@@ -1,0 +1,184 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+from ai_hub.backends import BackendSet
+from ai_hub.config import PresetRegistry, Settings
+from ai_hub.proxy import create_app
+
+
+class FakeBackend:
+    def __init__(self, app: FastAPI, socket_path: Path) -> None:
+        self.app = app
+        self.socket_path = socket_path
+        self.socket_path.touch()
+        self._client = httpx.AsyncClient(
+            base_url="http://backend",
+            transport=httpx.ASGITransport(app=app),
+            timeout=None,
+        )
+        self.ensure_started = AsyncMock()
+
+    def client(self) -> httpx.AsyncClient:
+        return self._client
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+
+def backend_app() -> FastAPI:
+    app = FastAPI()
+    app.state.unloaded = []
+
+    @app.post("/models/unload")
+    async def unload_model(request: Request):
+        body = await request.json()
+        app.state.unloaded.append(body["model"])
+        return {"success": True, "model": body["model"]}
+
+    @app.get("/models")
+    async def models():
+        return {"data": []}
+
+    @app.post("/cleanup")
+    async def cleanup():
+        return {"status": "cleaned"}
+
+    @app.post("/v1/chat/completions")
+    async def completion(request: Request):
+        body = await request.json()
+        return {"model": body["model"], "choices": []}
+
+    @app.post("/sdxl_t2i")
+    async def generate(request: Request):
+        form = await request.form()
+        uploaded = await form["init-image"].read()
+        result = {"preset": form["preset"], "upload_size": len(uploaded)}
+        await form.close()
+        return result
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    return app
+
+
+class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        llm_presets = root / "models.ini"
+        llm_presets.write_text(
+            "[*]\nctx-size=32768\n\n[qwen-small]\nmodel=qwen.gguf\n\n[qwen-caption]\nmodel=caption.gguf\n",
+            encoding="utf-8",
+        )
+        sd_presets = root / "presets.ini"
+        sd_presets.write_text(
+            "[sdxl_juggernaut]\nfamily=sdxl\n\n[flux_fp8]\nfamily=flux\n",
+            encoding="utf-8",
+        )
+        self.llm_presets = llm_presets
+        self.sd_presets = sd_presets
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def settings(self, routing: str = "") -> Settings:
+        root = Path(self.temp.name)
+        rules = root / "routing.yaml"
+        rules.write_text(routing, encoding="utf-8")
+        return Settings(
+            host="127.0.0.1",
+            port=7870,
+            llm_socket=root / "llm.sock",
+            sd_socket=root / "sd.sock",
+            sd_port=7860,
+            llm_presets=self.llm_presets,
+            sd_presets=self.sd_presets,
+            routing_file=rules,
+            llm_command=(),
+            sd_command=(),
+            request_timeout=0,
+        )
+
+    def app_with_fake_backends(self, routing: str = ""):
+        app = create_app(self.settings(routing))
+        fake = FakeBackend(backend_app(), Path(self.temp.name) / "backend.sock")
+        app.state.hub.backends = BackendSet.__new__(BackendSet)
+        app.state.hub.backends.llm = fake
+        app.state.hub.backends.sd = fake
+        return app, fake
+
+    def test_matrix_requires_membership_in_same_allow_and_deny_wins(self):
+        app = create_app(self.settings(
+            "allow:\n  - [qwen-small, qwen-caption]\n  - [qwen-small, sdxl_juggernaut]\n"
+            "deny:\n  - [qwen-small, sdxl_juggernaut]\n"
+        ))
+        registry: PresetRegistry = app.state.hub.registry
+
+        self.assertTrue(registry.compatible("qwen-small", "qwen-caption"))
+        self.assertFalse(registry.compatible("qwen-caption", "sdxl_juggernaut"))
+        self.assertFalse(registry.compatible("qwen-small", "sdxl_juggernaut"))
+        self.assertTrue(registry.compatible("qwen-small", "qwen-small"))
+
+    def test_matrix_globs_match_preset_names(self):
+        app = create_app(self.settings(
+            "allow:\n  - [qwen*, sdxl*]\n"
+            "deny:\n  - [qwen-caption, sdxl*]\n"
+        ))
+        registry: PresetRegistry = app.state.hub.registry
+
+        self.assertTrue(registry.compatible("qwen-small", "sdxl_juggernaut"))
+        self.assertFalse(registry.compatible("qwen-caption", "sdxl_juggernaut"))
+
+    def test_unknown_llm_preset_is_rejected(self):
+        app, fake = self.app_with_fake_backends()
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={"model": "not-registered", "messages": []},
+            )
+
+        self.assertEqual(response.status_code, 422)
+        fake.ensure_started.assert_not_awaited()
+
+    def test_sd_request_forwards_streamed_file_and_default_preset(self):
+        app, _ = self.app_with_fake_backends()
+        with TestClient(app) as client:
+            response = client.post(
+                "/sdxl_t2i",
+                files={"init-image": ("input.png", b"image bytes", "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"preset": "sdxl_juggernaut", "upload_size": len(b"image bytes")},
+        )
+
+    def test_incompatible_preset_unloads_prior_backend_before_forwarding(self):
+        app, fake = self.app_with_fake_backends(
+            "allow:\n  - [qwen-small, sdxl_juggernaut]\n"
+            "deny:\n  - [qwen-small, sdxl_juggernaut]\n"
+        )
+        with TestClient(app) as client:
+            first = client.post(
+                "/v1/chat/completions",
+                json={"model": "qwen-small", "messages": []},
+            )
+            second = client.post(
+                "/sdxl_t2i",
+                files={"init-image": ("input.png", b"image bytes", "image/png")},
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(fake.app.state.unloaded, ["qwen-small"])
+        self.assertEqual(app.state.hub.resident["llm"], set())
+        self.assertEqual(app.state.hub.resident["sd"], {"sdxl_juggernaut"})

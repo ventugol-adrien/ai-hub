@@ -1,0 +1,20 @@
+[project]
+name = "ai-hub"
+version = "0.1.0"
+description = "Preset-based request router for local AI backends"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "python-multipart>=0.0.20",
+    "pyyaml>=6,<7",
+    "uvicorn>=0.34,<1",
+]
+
+[project.scripts]
+ai-hub = "ai_hub.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10.8,<0.11.0"]
+build-backend = "uv_build"
