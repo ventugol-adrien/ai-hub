@@ -137,6 +137,24 @@ class ProxyTests(unittest.TestCase):
         self.assertTrue(registry.compatible("qwen-small", "sdxl_juggernaut"))
         self.assertFalse(registry.compatible("qwen-caption", "sdxl_juggernaut"))
 
+    def test_llm_ui_assets_and_model_validation(self):
+        app, fake = self.app_with_fake_backends()
+
+        @fake.app.get("/")
+        @fake.app.get("/props")
+        @fake.app.get("/_app/entry.js")
+        async def asset(request: Request):
+            return {"path": request.url.path}
+
+        with TestClient(app) as client:
+            for path in ("/", "/props", "/_app/entry.js"):
+                self.assertEqual(client.get("/llm" + path).json(), {"path": path})
+            self.assertEqual(client.post("/llm/sdxl_t2i").status_code, 404)
+            self.assertEqual(client.post("/llm/unload").status_code, 404)
+            chat = "/llm/v1/chat/completions"
+            self.assertEqual(client.post(chat, json={"model": "unknown"}).status_code, 422)
+            self.assertEqual(client.post(chat, json={"model": "qwen-small"}).status_code, 200)
+
     def test_unknown_llm_preset_is_rejected(self):
         app, fake = self.app_with_fake_backends()
         with TestClient(app) as client:

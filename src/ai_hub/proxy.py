@@ -124,15 +124,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.api_route(
         "/{path:path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
     async def forward(path: str, request: Request) -> Response:
-        normalized = "/" + path
-        if normalized.startswith("/v1/") or normalized in {
+        llm_only = path.startswith("llm/")
+        normalized = "/" + path.removeprefix("llm/")
+        ui_read = llm_only and request.method in {"GET", "HEAD"} and (
+            normalized.startswith("/_app/") or normalized in {
+                "/", "/props", "/favicon.ico", "/favicon.svg",
+                "/apple-touch-icon-180x180.png", "/manifest.webmanifest",
+            }
+        )
+        if ui_read or normalized.startswith("/v1/") or normalized in {
             "/completion", "/infill", "/rerank", "/props", "/models",
         }:
             backend_name = "llm"
-        elif normalized.removeprefix("/").split("/", 1)[0] in SD_ROUTES:
+        elif not llm_only and normalized.removeprefix("/").split("/", 1)[0] in SD_ROUTES:
             backend_name = "sd"
         else:
             raise HTTPException(status_code=404, detail="No backend route")
@@ -141,7 +148,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         form: FormData | None = None
         files: list[tuple[str, tuple[str | None, object, str | None]]] | None = None
         backend = state.backends.get(backend_name)
-        if backend_name == "llm" and normalized not in LLM_MODELLESS_ROUTES:
+        if backend_name == "llm" and not ui_read and normalized not in LLM_MODELLESS_ROUTES:
             try:
                 payload = await request.json()
             except (JSONDecodeError, UnicodeDecodeError) as exc:
