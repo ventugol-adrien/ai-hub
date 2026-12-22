@@ -72,9 +72,13 @@ allowed.
 For a dedicated llama-server hostname, proxy `/` to `/llm/` and `/health`
 to `/health`. The `/llm/` prefix serves the UI and forwards LLM requests
 through the same preset checks without exposing SD or hub administration.
+UI model loads use the GPU routing matrix. Explicit unloads wait for the
+selected model to stop without evicting other presets. The model event stream
+and stream lookup do not require a model or hold the GPU lock.
 
 The hub proxies LLM `/v1/*` requests and the SD generation routes
 `/flux_fp8_t2i`, `/flux_fp8_i2i`, `/krea2_fp8_t2i`, `/krea2_fp8_i2i`,
+`/moss_int8_t2i`, `/moss_int8_i2i`, `/qwen21_int8_t2i`, `/qwen21_int8_i2i`,
 `/sdxl_t2i`, `/sdxl_i2i`, `/minimax_fp8_t2v`, and `/minimax_fp8_i2v`.
 LLM generation requests must provide a registered `model` name. SD requests
 may provide a registered `preset` multipart field; otherwise the route's

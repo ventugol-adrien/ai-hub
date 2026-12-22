@@ -55,9 +55,13 @@ def backend_app() -> FastAPI:
         return {"model": body["model"], "choices": []}
 
     @app.post("/sdxl_t2i")
+    @app.post("/moss_int8_t2i")
+    @app.post("/moss_int8_i2i")
+    @app.post("/qwen21_int8_t2i")
+    @app.post("/qwen21_int8_i2i")
     async def generate(request: Request):
         form = await request.form()
-        uploaded = await form["init-image"].read()
+        uploaded = await form["init-image"].read() if "init-image" in form else b""
         result = {"preset": form["preset"], "upload_size": len(uploaded)}
         await form.close()
         return result
@@ -80,7 +84,8 @@ class ProxyTests(unittest.TestCase):
         )
         sd_presets = root / "presets.ini"
         sd_presets.write_text(
-            "[sdxl_juggernaut]\nfamily=sdxl\n\n[flux_fp8]\nfamily=flux\n",
+            "[sdxl_juggernaut]\nfamily=sdxl\n\n[flux_fp8]\nfamily=flux\n"
+            "[custom_moss]\nfamily=moss\n[qwen21_int8]\nfamily=qwen21\n",
             encoding="utf-8",
         )
         self.llm_presets = llm_presets
@@ -114,6 +119,38 @@ class ProxyTests(unittest.TestCase):
         app.state.hub.backends.llm = fake
         app.state.hub.backends.sd = fake
         return app, fake
+
+    def test_ui_switch_and_unload(self):
+        app, fake = self.app_with_fake_backends()
+
+        @fake.app.post("/models/load")
+        async def load():
+            return {"success": True}
+
+        with TestClient(app) as client:
+            load_path = "/llm/models/load"
+            self.assertEqual(client.post(load_path, json={"model": "unknown"}).status_code, 422)
+            for model in ("qwen-small", "qwen-caption"):
+                self.assertTrue(client.post(load_path, json={"model": model}).json()["success"])
+                self.assertEqual(client.get("/status").json()["llm"], [model])
+            self.assertEqual(fake.app.state.unloaded, ["qwen-small"])
+            result = client.post("/llm/models/unload", json={"model": "qwen-caption"})
+            self.assertTrue(result.json()["success"])
+            self.assertEqual(client.get("/status").json()["llm"], [])
+            self.assertEqual(client.post("/models/load", json={"model": "qwen-small"}).status_code, 404)
+
+    def test_ui_status_and_lookup_without_model(self):
+        app, fake = self.app_with_fake_backends()
+
+        @fake.app.get("/models/sse")
+        @fake.app.post("/v1/streams/lookup")
+        async def metadata():
+            return {"ok": True}
+
+        with TestClient(app) as client:
+            self.assertTrue(client.get("/llm/models/sse").json()["ok"])
+            self.assertTrue(client.post("/llm/v1/streams/lookup", json={}).json()["ok"])
+            self.assertEqual(client.post("/llm/v1/chat/completions", json={}).status_code, 422)
 
     def test_matrix_requires_membership_in_same_allow_and_deny_wins(self):
         app = create_app(self.settings(
@@ -165,6 +202,23 @@ class ProxyTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 422)
         fake.ensure_started.assert_not_awaited()
+
+    def test_int8_generation_and_edit_routes(self):
+        app, _ = self.app_with_fake_backends()
+        with TestClient(app) as client:
+            for family, preset in (("moss", "custom_moss"), ("qwen21", "qwen21_int8")):
+                for mode in ("t2i", "i2i"):
+                    with self.subTest(family=family, mode=mode):
+                        files = {"prompt": (None, "city street")}
+                        if family == "moss":
+                            files["preset"] = (None, preset)
+                        if mode == "i2i":
+                            files["init-image"] = ("input.png", b"image", "image/png")
+                        response = client.post(f"/{family}_int8_{mode}", files=files)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json(), {
+                            "preset": preset, "upload_size": 5 if mode == "i2i" else 0,
+                        })
 
     def test_sd_request_forwards_streamed_file_and_default_preset(self):
         app, _ = self.app_with_fake_backends()

@@ -18,6 +18,10 @@ SD_ROUTES = {
     "flux_fp8_i2i": "flux_fp8",
     "krea2_fp8_t2i": "krea2_fp8",
     "krea2_fp8_i2i": "krea2_fp8",
+    "moss_int8_t2i": "moss_int8",
+    "moss_int8_i2i": "moss_int8",
+    "qwen21_int8_t2i": "qwen21_int8",
+    "qwen21_int8_i2i": "qwen21_int8",
     "sdxl_t2i": "sdxl_juggernaut",
     "sdxl_i2i": "sdxl_juggernaut",
     "minimax_fp8_t2v": "minimax_fp8",
@@ -131,11 +135,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         normalized = "/" + path.removeprefix("llm/")
         ui_read = llm_only and request.method in {"GET", "HEAD"} and (
             normalized.startswith("/_app/") or normalized in {
-                "/", "/props", "/favicon.ico", "/favicon.svg",
+                "/", "/props", "/favicon.ico", "/favicon.svg", "/models/sse",
+                "/service-worker.js", "/build.json",
                 "/apple-touch-icon-180x180.png", "/manifest.webmanifest",
             }
         )
-        if ui_read or normalized.startswith("/v1/") or normalized in {
+        ui_lookup = llm_only and request.method == "POST" and normalized == "/v1/streams/lookup"
+        model_control = llm_only and request.method == "POST" and normalized in {
+            "/models/load", "/models/unload",
+        }
+        unloading = model_control and normalized == "/models/unload"
+        if ui_read or model_control or normalized.startswith("/v1/") or normalized in {
             "/completion", "/infill", "/rerank", "/props", "/models",
         }:
             backend_name = "llm"
@@ -148,7 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         form: FormData | None = None
         files: list[tuple[str, tuple[str | None, object, str | None]]] | None = None
         backend = state.backends.get(backend_name)
-        if backend_name == "llm" and not ui_read and normalized not in LLM_MODELLESS_ROUTES:
+        if backend_name == "llm" and not (ui_read or ui_lookup) and normalized not in LLM_MODELLESS_ROUTES:
             try:
                 payload = await request.json()
             except (JSONDecodeError, UnicodeDecodeError) as exc:
@@ -184,10 +194,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await state.lock.acquire()
                 acquired = True
                 try:
-                    for current_backend, loaded in state.resident.items():
-                        for current in tuple(loaded):
-                            if not state.registry.compatible(current, preset):
-                                await state.unload(current_backend, current)
+                    if not unloading:
+                        for current_backend, loaded in state.resident.items():
+                            for current in tuple(loaded):
+                                if not state.registry.compatible(current, preset):
+                                    await state.unload(current_backend, current)
                     await backend.ensure_started()
                 except BaseException:
                     state.lock.release()
@@ -201,7 +212,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 and not (files is not None and key.lower() == "content-type")
             }
             target = f"{normalized}"
-            if request.url.query:
+            if unloading:
+                target += "?wait=1"
+            elif request.url.query:
                 target += f"?{request.url.query}"
             if files is not None:
                 outgoing = backend.client().build_request(
@@ -213,8 +226,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     request.method, target, headers=headers, content=content
                 )
             upstream = await backend.client().send(outgoing, stream=True)
-            if preset is not None:
-                state.resident[backend_name].add(preset)
+            if preset is not None and upstream.is_success:
+                if unloading:
+                    state.resident[backend_name].discard(preset)
+                else:
+                    state.resident[backend_name].add(preset)
         except httpx.HTTPError as exc:
             if acquired:
                 state.lock.release()
