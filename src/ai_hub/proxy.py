@@ -47,6 +47,7 @@ class HubState:
         self.registry = PresetRegistry.load(settings)
         self.resident: dict[str, set[str]] = {"llm": set(), "sd": set()}
         self.lock = asyncio.Lock()
+        self.cpu_lock = asyncio.Lock()
 
     async def unload(
         self, backend_name: str, preset: str | None = None, *, force: bool = False
@@ -145,11 +146,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "/models/load", "/models/unload",
         }
         unloading = model_control and normalized == "/models/unload"
+        depth = path == "depth_map" and request.method == "POST"
+        if depth and path not in state.registry.rules.cpu_allow:
+            raise HTTPException(status_code=403, detail="CPU depth_map is not enabled in routing.yaml")
         if ui_read or model_control or normalized.startswith("/v1/") or normalized in {
             "/completion", "/infill", "/rerank", "/props", "/models",
         }:
             backend_name = "llm"
-        elif not llm_only and normalized.removeprefix("/").split("/", 1)[0] in SD_ROUTES:
+        elif depth or (not llm_only and normalized.removeprefix("/").split("/", 1)[0] in SD_ROUTES):
             backend_name = "sd"
         else:
             raise HTTPException(status_code=404, detail="No backend route")
@@ -170,7 +174,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=422, detail=f"Unknown LLM preset: {preset}")
         elif backend_name == "sd":
             command = normalized.removeprefix("/").split("/", 1)[0]
-            default_preset = SD_ROUTES[command]
             try:
                 form = await request.form()
             except (MultiPartException, ValueError) as exc:
@@ -179,31 +182,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if config_override:
                 await form.close()
                 raise HTTPException(status_code=422, detail="Per-request config overrides are disabled")
-            preset_value = form.get("preset") or default_preset
-            if not isinstance(preset_value, str) or not state.registry.contains("sd", preset_value):
-                await form.close()
-                raise HTTPException(status_code=422, detail=f"Unknown SD preset: {preset_value}")
-            preset = preset_value
+            if depth:
+                if form.getlist("device") != ["cpu"] or "preset" in form or "config" in form:
+                    await form.close()
+                    raise HTTPException(status_code=422, detail="Depth requires device=cpu and no preset or config")
+                # Older workers ignore device fields. Never send them an unarbitrated GPU job.
+                normalized = "/depth_map/cpu"
+            else:
+                preset_value = form.get("preset") or SD_ROUTES[command]
+                if not isinstance(preset_value, str) or not state.registry.contains("sd", preset_value):
+                    await form.close()
+                    raise HTTPException(status_code=422, detail=f"Unknown SD preset: {preset_value}")
+                preset = preset_value
             files = _multipart_files(form, preset)
 
+        lock = state.cpu_lock if depth else state.lock
         acquired = False
         try:
-            if preset is None:
-                await backend.ensure_started()
-            else:
-                await state.lock.acquire()
+            if depth or preset is not None:
+                await lock.acquire()
                 acquired = True
-                try:
-                    if not unloading:
-                        for current_backend, loaded in state.resident.items():
-                            for current in tuple(loaded):
-                                if not state.registry.compatible(current, preset):
-                                    await state.unload(current_backend, current)
-                    await backend.ensure_started()
-                except BaseException:
-                    state.lock.release()
-                    acquired = False
-                    raise
+            if preset is not None and not unloading:
+                for current_backend, loaded in state.resident.items():
+                    for current in tuple(loaded):
+                        if not state.registry.compatible(current, preset):
+                            await state.unload(current_backend, current)
+            await backend.ensure_started()
 
             headers = {
                 key: value
@@ -233,12 +237,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     state.resident[backend_name].add(preset)
         except httpx.HTTPError as exc:
             if acquired:
-                state.lock.release()
+                lock.release()
                 acquired = False
             raise HTTPException(status_code=502, detail=f"{backend_name} backend request failed: {exc}") from exc
         except BaseException:
             if acquired:
-                state.lock.release()
+                lock.release()
                 acquired = False
             raise
         finally:
@@ -256,9 +260,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 async for chunk in upstream.aiter_raw():
                     yield chunk
             finally:
-                await upstream.aclose()
-                if acquired:
-                    state.lock.release()
+                try:
+                    await upstream.aclose()
+                finally:
+                    if acquired:
+                        lock.release()
 
         return StreamingResponse(
             stream_upstream(),
@@ -270,7 +276,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _multipart_files(
-    form: FormData, preset: str
+    form: FormData, preset: str | None
 ) -> list[tuple[str, tuple[str | None, object, str | None]]]:
     result: list[tuple[str, tuple[str | None, object, str | None]]] = []
     includes_preset = False
@@ -283,6 +289,6 @@ def _multipart_files(
             result.append((name, (value.filename, value.file, value.content_type)))
         else:
             result.append((name, (None, str(value), None)))
-    if not includes_preset:
+    if preset is not None and not includes_preset:
         result.append(("preset", (None, preset, None)))
     return result

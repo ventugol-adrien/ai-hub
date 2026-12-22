@@ -97,6 +97,7 @@ class Settings:
 class RoutingRules:
     allow: tuple[frozenset[str], ...]
     deny: tuple[frozenset[str], ...]
+    cpu_allow: frozenset[str] = frozenset()
 
 
 def _read_presets(path: Path) -> frozenset[str]:
@@ -116,7 +117,11 @@ def _read_rules(path: Path) -> RoutingRules:
         config = yaml.safe_load(file) or {}
     if not isinstance(config, dict):
         raise ValueError(f"Routing file must contain a mapping: {path}")
+    cpu_allow = config.get("cpu_allow", [])
+    if not isinstance(cpu_allow, list) or any(name != "depth_map" for name in cpu_allow):
+        raise ValueError(f"cpu_allow must be a list of supported CPU operations (depth_map) in {path}")
     return RoutingRules(
+        cpu_allow=frozenset(cpu_allow),
         allow=_read_rule_lists(config.get("allow", []), "allow", path),
         deny=_read_rule_lists(config.get("deny", []), "deny", path),
     )

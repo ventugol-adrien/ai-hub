@@ -1,6 +1,6 @@
 [project]
 name = "ai-hub"
-version = "0.3.0"
+version = "0.4.0"
 description = "Preset-based request router for local AI backends"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"

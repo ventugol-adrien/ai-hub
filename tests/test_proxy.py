@@ -120,6 +120,41 @@ class ProxyTests(unittest.TestCase):
         app.state.hub.backends.sd = fake
         return app, fake
 
+    def test_cpu_depth_requires_explicit_permission(self):
+        app, fake = self.app_with_fake_backends()
+        with TestClient(app) as client:
+            response = client.post("/depth_map", data={"device": "cpu"}, files={"image": b"test"})
+            self.assertEqual(response.status_code, 403)
+            fake.ensure_started.assert_not_awaited()
+
+    def test_cpu_depth_uses_separate_admission(self):
+        app, fake = self.app_with_fake_backends("cpu_allow: [depth_map]")
+
+        @fake.app.post("/depth_map/cpu")
+        async def depth(request: Request):
+            self.assertTrue(app.state.hub.cpu_lock.locked())
+            async with request.form() as form:
+                self.assertNotIn("preset", form)
+                return {"size": len(await form["image"].read()), "device": form["device"]}
+
+        with TestClient(app) as client:
+            state = app.state.hub
+            state.resident["sd"].add("custom_moss")
+            state.resident["llm"].add("qwen-small")
+            state.lock.acquire = AsyncMock(side_effect=AssertionError("GPU arbitration"))
+            before = client.get("/status").json()
+            response = client.post("/depth_map", data={"device": "cpu"}, files={"image": b"test"})
+            self.assertEqual(response.json(), {"size": 4, "device": "cpu"})
+            self.assertFalse(state.cpu_lock.locked())
+            self.assertEqual(client.get("/status").json(), before)
+            fake.ensure_started.side_effect = httpx.ConnectError("offline")
+            self.assertEqual(client.post("/depth_map", data={"device": "cpu"}).status_code, 502)
+            self.assertFalse(state.cpu_lock.locked())
+            for data in ({}, {"device": "gpu"}, {"device": "auto"}, {"device": ["cpu", "gpu"]},
+                         {"device": "cpu", "preset": "custom_moss"}):
+                with self.subTest(data=data):
+                    self.assertEqual(client.post("/depth_map", data=data).status_code, 422)
+
     def test_ui_switch_and_unload(self):
         app, fake = self.app_with_fake_backends()
 

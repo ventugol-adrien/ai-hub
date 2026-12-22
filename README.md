@@ -49,6 +49,7 @@ allow:
   - [qwen4-caption, sdxl_juggernaut]
 deny:
   - [qwen3.5-4b-unc, flux_fp8]
+cpu_allow: [depth_map]
 ```
 
 When a preset is requested, each tracked resident preset is evaluated against
@@ -85,7 +86,15 @@ may provide a registered `preset` multipart field; otherwise the route's
 existing default preset is used. Per-request alternate `config` files are
 rejected so routing remains tied to the configured preset registry.
 
-`/upscale`, spatial-map routes, and arbitrary backend management routes are not
+`POST /depth_map` accepts an `image` upload with explicit `device=cpu` and
+no preset or config. CPU operations are denied (403) unless explicitly listed
+in `cpu_allow`. The hub admits one CPU request at a time independently of GPU
+work. The worker releases the estimator after each request, including on error,
+without changing GPU residency.
+It requires the worker's CPU-only `/depth_map/cpu` route; older workers return
+404 rather than silently running on GPU. Use SD Router directly for auto/GPU.
+
+`/upscale`, other spatial-map routes, and arbitrary backend management routes are not
 proxied. Use the backend daemons directly for those operations.
 
 On startup, any backend already running has its resident models unloaded so
